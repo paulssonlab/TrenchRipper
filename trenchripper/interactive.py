@@ -67,7 +67,9 @@ class kymograph_interactive(kymograph_multifov):
                                   filter_channel=Dropdown(options=self.channels+[None]),\
                                   invert=Dropdown(options=[True,False],\
                                   value=False), selected_fov_list=SelectMultiple(options=self.fov_list),t_subsample_step=IntSlider(value=10,\
-                                  min=0, max=200, step=1));
+                                  min=0, max=200, step=1),\
+                                  seg_projection_channels=SelectMultiple(options=self.channels,value=(),description='FISH projection channels (optional):',\
+                                  style={'description_width':'initial'}));
         display(import_hdf5)
 
     def preview_y_precentiles(self,imported_array_list, y_percentile, y_foreground_percentile, smoothing_kernel_y_dim_0,\
@@ -469,6 +471,7 @@ class kymograph_interactive(kymograph_multifov):
         self.final_params["All Channels"] = self.all_channels
         self.final_params["Filter Channel"] = self.filter_channel
         self.final_params["Invert"] = self.invert
+        self.final_params["Segmentation Projection Channels"] = self.seg_projection_channels
 
         for key,value in self.final_params.items():
             print(key + " " + str(value))

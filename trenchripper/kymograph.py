@@ -156,12 +156,48 @@ def match_midpoints(midpoints, consensus_midpoints, midpoint_dist_tolerence):
 
     return matched_min_cons_idx, match_mask
 
+def get_seg_projection(hdf5path,file_indices,channels,scale=10000.,upper_percentile=99.9,subsample=8):
+    """Single trench-finding image for a FISH (barcode) run: a maximum
+    intensity projection over all timepoints (rounds) and all the given
+    channels of one fov. No single round or channel lights up every trench,
+    but the projection over all of them does.
+
+    Each channel is put on a common scale before the channels are combined
+    (its median over the fov's stack maps to 0, its upper percentile to
+    'scale'), so that a bright channel does not swamp a dim one.
+
+    Args:
+        hdf5path (str): Folder with the extracted hdf5_<file_idx>.hdf5 files.
+        file_indices (list): All file indices that belong to the fov.
+        channels (list): Channels to project over.
+        scale (float): Value given to the upper percentile of each channel.
+        upper_percentile (float): Percentile of each channel used as its scale.
+        subsample (int): Step in y and x used when estimating the percentiles.
+
+    Returns:
+        array: uint16 image of shape (y,x).
+    """
+    projection = None
+    for channel in channels:
+        channel_max,sample = (None,[])
+        for file_idx in file_indices:
+            with h5py.File(hdf5path+"/hdf5_"+str(file_idx)+".hdf5","r") as infile:
+                img_arr = infile[channel][:] # t x y x x
+            sample.append(img_arr[:,::subsample,::subsample].flatten())
+            file_max = img_arr.max(axis=0)
+            channel_max = file_max if channel_max is None else np.maximum(channel_max,file_max)
+        sample = np.concatenate(sample)
+        background,upper = (np.median(sample),np.percentile(sample,upper_percentile))
+        channel_max = (channel_max.astype(np.float32)-background)*(scale/max(upper-background,1.))
+        projection = channel_max if projection is None else np.maximum(projection,channel_max)
+    return np.clip(projection,0.,65535.).astype(np.uint16)
+
 class kymograph_cluster:
     def __init__(self,headpath="",paramfile=False,all_channels=[""],filter_channel=None,trench_len_y=270,padding_y=20,trench_width_x=30,use_median_drift=False,\
                  invert=False,y_percentile=85,y_foreground_percentile=80,y_min_edge_dist=50,midpoint_dist_tolerence=50,smoothing_kernel_y=(1,9),y_percentile_threshold=0.2,\
                  top_orientation=0,expected_num_rows=None,alternate_orientation=True,alternate_over_rows=False,consensus_orientations=None,\
                  consensus_midpoints=None,x_percentile=85,background_kernel_x=(1,21),smoothing_kernel_x=(1,9),otsu_scaling=1.,min_threshold=0,trench_present_thr=0.,\
-                o2_file_rename_latency=10.):
+                o2_file_rename_latency=10.,seg_projection_channels=None):
 
         if paramfile:
             parampath = headpath + "/kymograph.par"
@@ -194,6 +230,7 @@ class kymograph_cluster:
             otsu_scaling = param_dict["Otsu Threshold Scaling"]
             min_threshold= param_dict['Minimum X Threshold']
             trench_present_thr =  param_dict["Trench Presence Threshold"]
+            seg_projection_channels = param_dict.get("Segmentation Projection Channels",None) # absent in older param files
 
         self.headpath = headpath
         self.kymographpath = self.headpath + "/kymograph"
@@ -201,6 +238,9 @@ class kymograph_cluster:
         self.all_channels = all_channels
         self.filter_channel = filter_channel
         self.seg_channel = self.all_channels[0]
+        ## FISH runs only: if set, trenches are found on one projection over all timepoints of these channels
+        ## (see get_seg_projection) instead of on self.seg_channel
+        self.seg_projection_channels = list(seg_projection_channels) if seg_projection_channels else None
         self.metapath = self.headpath + "/metadata.hdf5"
         self.meta_handle = pandas_hdf5_handler(self.metapath)
 
@@ -258,7 +298,8 @@ class kymograph_cluster:
                                  "top_orientation":top_orientation,"expected_num_rows":expected_num_rows,"alternate_orientation":alternate_orientation,\
                                  "alternate_over_rows":alternate_over_rows,"consensus_orientations":consensus_orientations,"consensus_midpoints":consensus_midpoints,\
                                  "x_percentile":x_percentile,"background_kernel_x":background_kernel_x,"smoothing_kernel_x":smoothing_kernel_x,\
-                                "otsu_scaling":otsu_scaling,"min_x_threshold":min_threshold,"trench_present_thr":trench_present_thr}
+                                "otsu_scaling":otsu_scaling,"min_x_threshold":min_threshold,"trench_present_thr":trench_present_thr,\
+                                "seg_projection_channels":self.seg_projection_channels}
 
 
     def median_filter_2d(self,array,smoothing_kernel,edge_width=3):
@@ -284,6 +325,30 @@ class kymograph_cluster:
         med_filter[:,-kernel_pad[1]:] = end_edge
         return med_filter
 
+    def load_seg_arr(self,file_idx):
+        """Loads the images used to find trenches in one hdf5 file: the
+        segmentation channel, or, if 'self.seg_projection_channels' is set
+        (FISH runs), the fov's projection repeated at every timepoint. With
+        the projection the detected drift is zero by construction.
+
+        Args:
+            file_idx (int): Index of the hdf5 file.
+
+        Returns:
+            array: Array of shape (t,y,x). Read-only when it is a projection.
+        """
+        if self.seg_projection_channels is None:
+            with h5py.File(self.hdf5path+"/hdf5_"+str(file_idx)+".hdf5","r",rdcc_nbytes=self.metadata["chunk_cache_mem_size"]) as imported_hdf5_handle:
+                return imported_hdf5_handle[self.seg_channel][:] #t x y
+
+        fovdf = self.meta_handle.read_df("global",read_metadata=False)
+        fov_idx = fovdf[fovdf["File Index"]==file_idx].index.get_level_values("fov")[0]
+        fov_file_indices = sorted(fovdf.loc[fov_idx]["File Index"].unique().tolist())
+        with h5py.File(self.hdf5path+"/hdf5_"+str(file_idx)+".hdf5","r") as imported_hdf5_handle:
+            num_timepoints = imported_hdf5_handle[self.seg_projection_channels[0]].shape[0]
+        projection = get_seg_projection(self.hdf5path,fov_file_indices,self.seg_projection_channels)
+        return np.broadcast_to(projection,(num_timepoints,)+projection.shape)
+
     def get_smoothed_y_percentiles(self,file_idx,y_percentile,y_foreground_percentile,smoothing_kernel_y):
         """For each imported array, computes the percentile along the x-axis of
         the segmentation channel, generating a (y,t) array. Then performs
@@ -299,19 +364,17 @@ class kymograph_cluster:
             h5py.File: Hdf5 file handle corresponding to the output hdf5 dataset "data", a smoothed
             percentile array of shape (y,t).
         """
-        with h5py.File(self.hdf5path+"/hdf5_"+str(file_idx)+".hdf5","r",rdcc_nbytes=self.metadata["chunk_cache_mem_size"]) as imported_hdf5_handle:
-        # with h5py_cache.File(self.hdf5path+"/hdf5_"+str(file_idx)+".hdf5","r",chunk_cache_mem_size=self.metadata["chunk_cache_mem_size"]) as imported_hdf5_handle:
-            img_arr = imported_hdf5_handle[self.seg_channel][:] #t x y
-            if self.invert:
-                img_arr = sk.util.invert(img_arr)
-            perc_arr = np.percentile(img_arr,y_percentile,axis=2,interpolation='lower')
-            y_percentiles_smoothed = self.median_filter_2d(perc_arr,smoothing_kernel_y)
+        img_arr = self.load_seg_arr(file_idx) #t x y
+        if self.invert:
+            img_arr = sk.util.invert(img_arr)
+        perc_arr = np.percentile(img_arr,y_percentile,axis=2,interpolation='lower')
+        y_percentiles_smoothed = self.median_filter_2d(perc_arr,smoothing_kernel_y)
 
-            min_qth_percentile = y_percentiles_smoothed.min(axis=1)[:, np.newaxis]
-##             max_qth_percentile = y_percentiles_smoothed.max(axis=1)[:, np.newaxis]
-            max_qth_percentile = np.percentile(y_percentiles_smoothed,y_foreground_percentile,axis=1)[:, np.newaxis]
-            y_percentiles_smoothed = (y_percentiles_smoothed - min_qth_percentile)/(max_qth_percentile - min_qth_percentile)
-            y_percentiles_smoothed = np.minimum(y_percentiles_smoothed,1.)
+        min_qth_percentile = y_percentiles_smoothed.min(axis=1)[:, np.newaxis]
+##         max_qth_percentile = y_percentiles_smoothed.max(axis=1)[:, np.newaxis]
+        max_qth_percentile = np.percentile(y_percentiles_smoothed,y_foreground_percentile,axis=1)[:, np.newaxis]
+        y_percentiles_smoothed = (y_percentiles_smoothed - min_qth_percentile)/(max_qth_percentile - min_qth_percentile)
+        y_percentiles_smoothed = np.minimum(y_percentiles_smoothed,1.)
 
         return y_percentiles_smoothed
 
@@ -633,7 +696,7 @@ class kymograph_cluster:
         drift_orientation_and_initend_future = tuple((new_y_drift,drift_orientation_and_initend_future[1],drift_orientation_and_initend_future[2]))
         return drift_orientation_and_initend_future
 
-    def crop_y(self,file_idx,drift_orientation_and_initend_future,padding_y,trench_len_y):
+    def crop_y(self,file_idx,drift_orientation_and_initend_future,padding_y,trench_len_y,seg_only=False):
         """Performs cropping of the images in the y-dimension.
 
         Args:
@@ -649,6 +712,8 @@ class kymograph_cluster:
             a downward-oriented trench opening and 1 corresponds to a trench with an upward-oriented trench opening.
         Returns:
             array: A y-cropped array of shape (rows,channels,x,y,t).
+            If seg_only, the list holds one entry: the trench-finding images
+            from 'load_seg_arr' instead of every channel.
         """
         fovdf = self.meta_handle.read_df("global",read_metadata=False)
 #         fovdf = fovdf.loc[(slice(None), slice(self.t_range[0],self.t_range[1])),:]
@@ -671,10 +736,13 @@ class kymograph_cluster:
 
 
         channel_arr_list = []
-        for c,channel in enumerate(self.all_channels):
-            with h5py.File(self.hdf5path+"/hdf5_"+str(file_idx)+".hdf5","r",rdcc_nbytes=self.metadata["chunk_cache_mem_size"]) as imported_hdf5_handle:
-            # with h5py_cache.File(self.hdf5path+"/hdf5_"+str(file_idx)+".hdf5","r",chunk_cache_mem_size=self.metadata["chunk_cache_mem_size"]) as imported_hdf5_handle:
-                img_arr = imported_hdf5_handle[channel][image_indices[0]:image_indices[-1]+1]
+        for c,channel in enumerate([None] if seg_only else self.all_channels):
+            if seg_only:
+                img_arr = self.load_seg_arr(file_idx)[image_indices[0]:image_indices[-1]+1]
+            else:
+                with h5py.File(self.hdf5path+"/hdf5_"+str(file_idx)+".hdf5","r",rdcc_nbytes=self.metadata["chunk_cache_mem_size"]) as imported_hdf5_handle:
+                # with h5py_cache.File(self.hdf5path+"/hdf5_"+str(file_idx)+".hdf5","r",chunk_cache_mem_size=self.metadata["chunk_cache_mem_size"]) as imported_hdf5_handle:
+                    img_arr = imported_hdf5_handle[channel][image_indices[0]:image_indices[-1]+1]
             time_list = []
             lane_y_coords_list = []
             for t in range(img_arr.shape[0]):
@@ -715,7 +783,7 @@ class kymograph_cluster:
         Returns:
             array: A smoothed and background subtracted percentile array of shape (rows,x,t)
         """
-        channel_arr_list,_ = self.crop_y(file_idx,drift_orientation_and_initend_future,padding_y,trench_len_y)
+        channel_arr_list,_ = self.crop_y(file_idx,drift_orientation_and_initend_future,padding_y,trench_len_y,seg_only=True)
         cropped_in_y = channel_arr_list[0]
         if self.invert:
             cropped_in_y = sk.util.invert(cropped_in_y)
@@ -1759,16 +1827,31 @@ class kymograph_multifov(multifov):
                 with h5py.File(self.headpath + "/hdf5/hdf5_" + str(file_idx) + ".hdf5", "r") as infile:
                     file_list += [infile[channel][idx][:,:,np.newaxis] for idx in img_indices]
             channel_list.append(np.concatenate(file_list,axis=2))
+        if self.seg_projection_channels is not None:
+            ## FISH runs: the projection goes in front as an extra channel, so every later step finds trenches on it
+            projection = self.get_fov_seg_projection(fov)
+            channel_list.insert(0,np.broadcast_to(projection[:,:,np.newaxis],channel_list[0].shape))
         channel_array = np.array(channel_list)
         if self.invert:
             channel_array = sk.util.invert(channel_array)
         return channel_array
 
-    def import_hdf5_files(self,all_channels,seg_channel,filter_channel,invert,selected_fov_list,t_subsample_step):
+    def get_fov_seg_projection(self,fov):
+        """Projection over all timepoints (no subsampling) of
+        'self.seg_projection_channels' for one fov; see get_seg_projection."""
+        file_indices = sorted(self.metadf.loc[fov]["File Index"].unique().tolist())
+        return get_seg_projection(self.headpath + "/hdf5",file_indices,self.seg_projection_channels)
+
+    def import_hdf5_files(self,all_channels,seg_channel,filter_channel,invert,selected_fov_list,t_subsample_step,seg_projection_channels=None):
+        """seg_projection_channels (FISH runs only): if given, trenches are
+        found on one projection over all timepoints of these channels instead
+        of on seg_channel. The imported arrays then carry the projection as an
+        extra first channel."""
         seg_channel_idx = all_channels.index(seg_channel)
         all_channels.insert(0, all_channels.pop(seg_channel_idx))
         self.all_channels = all_channels
         self.seg_channel = all_channels[0]
+        self.seg_projection_channels = list(seg_projection_channels) if seg_projection_channels else None
         self.filter_channel = filter_channel
         self.selected_fov_list = selected_fov_list
         self.t_subsample_step = t_subsample_step
@@ -1996,8 +2079,12 @@ class kymograph_multifov(multifov):
             init_timepoint_fovdf = fovdf.loc[0:0,:].iloc[0]
             file_idx = int(init_timepoint_fovdf["File Index"])
             img_idx = int(init_timepoint_fovdf["Image Index"])
-            with h5py.File(self.headpath + "/hdf5/hdf5_" + str(file_idx) + ".hdf5", "r") as infile:
-                img_arr.append(infile[self.seg_channel][img_idx][:,:,np.newaxis])
+            if self.seg_projection_channels is not None:
+                fov_img = self.get_fov_seg_projection(fov_idx)
+            else:
+                with h5py.File(self.headpath + "/hdf5/hdf5_" + str(file_idx) + ".hdf5", "r") as infile:
+                    fov_img = infile[self.seg_channel][img_idx]
+            img_arr.append(fov_img[:,:,np.newaxis])
 
         img_arr = np.concatenate(img_arr,axis=2)
         y_percentiles = np.percentile(img_arr,y_percentile,axis=1,interpolation='lower')
@@ -2470,7 +2557,7 @@ class kymograph_multifov(multifov):
             list: A kymograph array of shape (channels,trenches,y_dim,x_dim,t_dim)
         """
         x_cropped = []
-        for channel in range(len(self.all_channels)):
+        for channel in range(cropped_in_y.shape[1]): # every imported channel (plus the projection, if used)
             kymographs = []
             for k in range(len(k_masks)):
                 k_mask = k_masks[k]
