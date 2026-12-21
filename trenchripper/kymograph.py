@@ -1540,11 +1540,9 @@ class kymograph_cluster:
         df = df[reordered_columns]
 
         ## NEW CODE ##
-        fov_idx = df.apply(lambda x: int(f'{x["fov"]:04n}{x["row"]:04n}{x["trench"]:04n}{x["timepoints"]:04n}'), axis=1)
-        df["FOV Parquet Index"] = fov_idx.persist()
-        wait(df);
-
-        df = df.set_index("FOV Parquet Index")
+        df = df.reset_index(drop=True)
+        df["FOV Parquet Index"] = df.apply(lambda x: int(f'{x["fov"]:04n}{x["row"]:04n}{x["trench"]:04n}{x["timepoints"]:04n}'), axis=1, meta=("FOV Parquet Index", int))
+        df = df.set_index("FOV Parquet Index",sorted=True)
         return df
 
     def reorg_kymograph(self,k,trenchids):
@@ -1748,7 +1746,6 @@ class kymograph_cluster:
         outputdf["Trenchid Timepoint Index"] = outputdf.apply(lambda x: int(f'{x["trenchid"]:08n}{x["timepoints"]:04n}'), axis=1, meta=int)
         outputdf["Trenchid Timepoint Index"] = outputdf["Trenchid Timepoint Index"].astype(int)
         ### END
-        outputdf = outputdf.drop(labels=["FOV Parquet Index"],axis=1)
         dd.to_parquet(outputdf, self.kymographpath + "/metadata_2",engine='pyarrow',compression='gzip',write_metadata_file=True,schema="infer")
         dask_controller.daskclient.cancel(outputdf)
         shutil.rmtree(self.kymographpath + "/metadata")
