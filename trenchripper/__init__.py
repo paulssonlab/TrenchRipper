@@ -22,6 +22,7 @@ from .marlin import *
 from .daskutils import *
 from .utils import *
 from .steadystate import *
+from .zring import *
 
 # jobqueue_config_path = (
 #     f"{os.path.dirname(os.path.abspath(__file__))}" + "/jobqueue.yaml"
